@@ -6363,6 +6363,12 @@ struct ParBufs {
     int* pos_h = nullptr;     // pinned [kParMax]
     int *cand_d = nullptr, *cand_h = nullptr;   // each row's k::cand_topk out, [kParMax][2 + 2 kCandCap]
     float* lp_msg = nullptr;  // a pass's messages, [n_core][4][kParMax][C]
+    // grouped routing, device, sized in par_init to min(kParMax * K, 64) slots. Not the block path's: that one
+    // also wants the speculative conv records, which --parallel does not allocate.
+    const uint8_t** blob = nullptr;
+    int *n = nullptr, *inv = nullptr, *tok = nullptr, *row = nullptr;
+    float *sg = nullptr, *su = nullptr, *wt = nullptr;
+    int grp_slots = 0;
 };
 ParBufs g_parb;
 std::map<int, FastGraph> g_pgraph;   // by the rows' slots (a bit each) and whether candidates are wanted
@@ -6378,23 +6384,34 @@ static bool par_group_exp_on() {
     return env && g_group_exp && !g_lane && !g_off && !g_two.on;
 }
 // The grouped kernels write S = T * K slots into h16 and y32, and 2 * S ints into route_d. group_route refuses
-// S > 64, and g_blk is sized for a window of kBlockMax * K. Anything that does not fit keeps the one-token loop
-// (that loop reuses one token's slots, so it does not need these bounds).
+// S > 64; g_parb.grp_slots is that cap. Anything that does not fit keeps the one-token loop (that loop reuses one
+// token's slots, so it does not need these bounds).
 static bool par_group_rows(const Work& W, int T, int K, int C) {
-    if (T < 2 || !par_group_exp_on() || !g_blk.ready) return false;
+    if (T < 2 || !par_group_exp_on() || !g_parb.blob) return false;
     const int S = T * K;
     const size_t T_buf = (size_t) std::max(W.Tm, W.T_sup);
     const size_t slot_rows = std::max<size_t>(64, T_buf);   // h16 and y32 (work_alloc)
-    return S > 0 && S <= 64 && S <= kBlockMax * K && (size_t) T <= T_buf && (size_t) S <= slot_rows &&
+    return S > 0 && S <= g_parb.grp_slots && (size_t) T <= T_buf && (size_t) S <= slot_rows &&
            (size_t) T * 2u * (size_t) C * 2u <= W.gu32_bytes;
 }
 
 void par_init(Model& M) {
     const Config& c = M.c;
-    // g_blk is what the grouped experts index. A captured step (g_pgraph) cannot allocate, so this is here, before
-    // the first capture, and never inside par_launches.
-    if (!g_blk.ready) block_init(M);
+    // Before any g_pgraph capture. No block_init: that path dies unless the speculative conv records exist, and
+    // --parallel does not allocate them. The eight routing buffers are this path's own.
     if (!g_par_arch) g_par_arch = k::arch_class();
+    if (par_group_exp_on()) {
+        const int S_max = std::min(kParMax * c.K, 64);
+        g_parb.blob = dalloc<const uint8_t*>(S_max);
+        g_parb.n = dalloc<int>(S_max);
+        g_parb.inv = dalloc<int>(S_max);
+        g_parb.tok = dalloc<int>((size_t) S_max * k::kGroupMax);
+        g_parb.row = dalloc<int>((size_t) S_max * k::kGroupMax);
+        g_parb.sg = dalloc<float>(S_max);
+        g_parb.su = dalloc<float>(S_max);
+        g_parb.wt = dalloc<float>(S_max);
+        g_parb.grp_slots = S_max;
+    }
     CU(cudaHostAlloc(&g_parb.emb_h, (size_t) kParMax * c.C * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&g_parb.pos_h, (size_t) kParMax * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&g_parb.cand_h, (size_t) kParMax * (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
@@ -6587,30 +6604,32 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             int* rtop = W.route_d;
             float* rw = (float*) (W.route_d + S);
             k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
-            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob,
-                           g_blk.n, g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
+            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_parb.blob,
+                           g_parb.n, g_parb.tok, g_parb.row, g_parb.sg, g_parb.su, g_parb.wt, g_parb.inv, g_s);
             if (exp_tc) {
                 uint16_t* limbs = (uint16_t*) W.gu32;
                 k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
-                k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
-                                    g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
+                k::experts_block_gu(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
+                                    g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                k::experts_block_down(g_parb.blob, g_parb.n, g_parb.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32,
+                                      g_s);
             } else if (g_par_arch >= 75 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 &&
                        C % 32 == 0 && c.F % 32 == 0) {
                 // (class 75: experts_block_*_q8 aborts below Turing. Volta keeps the row-dot grouped kernels.)
                 uint16_t* limbs = (uint16_t*) W.gu32;
                 k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
-                k::experts_block_gu_q8(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs,
-                                       g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_block_down_q8(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32,
-                                         g_s);
+                k::experts_block_gu_q8(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
+                                       g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                k::experts_block_down_q8(g_parb.blob, g_parb.n, g_parb.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16,
+                                         W.y32, g_s);
             } else {
-                k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
-                                            W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                k::experts_gate_up_swiglu_g(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, Ly.ty[0], Ly.ty[1],
+                                            Ly.eb[0], W.xq, C, c.F, g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16,
+                                            g_s);
+                k::experts_down_g(g_parb.blob, g_parb.n, g_parb.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
                                   W.y32, g_s);
             }
-            k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+            k::moe_combine_f32(W.y32, g_parb.inv, g_parb.wt, T, c.K, C, W.tmp, false, g_s);
             for (int t = 0; t < T; ++t) {
                 const bool ab = abl::row(sl[t]);
                 k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, nullptr, 0, 0, 1, C,
